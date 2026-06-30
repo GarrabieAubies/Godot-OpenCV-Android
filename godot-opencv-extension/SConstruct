@@ -1,0 +1,193 @@
+#!/usr/bin/env python
+import os
+import sys
+import shutil
+
+# ---------------------------------------------------------------------------
+# Android NDK auto-detection
+#
+# godot-cpp/tools/android.py logic:
+#   if ANDROID_HOME is set  → always uses ANDROID_HOME/ndk/<version>  (ignores ANDROID_NDK_ROOT)
+#   if ANDROID_HOME is not  → falls back to ANDROID_NDK_ROOT
+#
+# Android Studio sometimes installs the NDK directly at ANDROID_HOME/<version>/
+# instead of ANDROID_HOME/ndk/<version>/.  In that case we must:
+#   1. Set ANDROID_NDK_ROOT to the real NDK directory
+#   2. Clear ANDROID_HOME so godot-cpp uses the fallback
+# ---------------------------------------------------------------------------
+_NDK_VERSION = "23.2.8568313"
+if "ANDROID_HOME" in os.environ and "ANDROID_NDK_ROOT" not in os.environ:
+    _home          = os.environ["ANDROID_HOME"]
+    _ndk_canonical = os.path.join(_home, "ndk", _NDK_VERSION)
+    _ndk_flat      = os.path.join(_home, _NDK_VERSION)
+    if not os.path.isdir(_ndk_canonical) and os.path.isdir(_ndk_flat):
+        os.environ["ANDROID_NDK_ROOT"] = _ndk_flat
+        os.environ["ANDROID_HOME"] = ""  # falsy → godot-cpp falls back to ANDROID_NDK_ROOT
+
+# Camera2 NDK requires API 24. Inject before godot-cpp reads ARGUMENTS.
+if ARGUMENTS.get("platform") == "android" and "android_api_level" not in ARGUMENTS:
+    ARGUMENTS["android_api_level"] = "24"
+
+env = SConscript("godot-cpp/SConstruct")
+
+# For reference:
+# - CCFLAGS are compilation flags shared between C and C++
+# - CFLAGS are for C-specific compilation flags
+# - CXXFLAGS are for C++-specific compilation flags
+# - CPPFLAGS are for pre-processor flags
+# - CPPDEFINES are for pre-processor defines
+# - LINKFLAGS are for linking flags
+
+# ---------------------------------------------------------------------------
+# OpenCV Android SDK path
+# The zip extracts as: opencv-4.9.0-android-sdk/OpenCV-android-sdk/
+# Override with the OPENCV_ANDROID_SDK environment variable if needed.
+# ---------------------------------------------------------------------------
+opencv_android_sdk = os.environ.get(
+    "OPENCV_ANDROID_SDK",
+    "opencv-4.9.0-android-sdk/OpenCV-android-sdk"
+)
+
+# set this path to your library files. This is the location of dll, dylib and so files.
+opencv_library_path = [
+    'opencv/build/x64/vc16/lib',
+]
+
+opencv_header_files = [
+    "src/",
+    "opencv/build/include",
+]
+
+opencv_library_files = {
+    'windows': [
+        'opencv_world490.lib',
+        'opencv_world490d.lib'
+    ],
+    'macos': [
+        'libopencv_core.dylib',
+        'libopencv_imgcodecs.dylib',
+        'libopencv_imgproc.dylib',
+        'libopencv_videoio.dylib',
+        'libopencv_objdetect.dylib',
+        'libopencv_video.dylib',
+        'libopencv_tracking.dylib'
+    ],
+    'linux': [
+        'libopencv_core.so',
+        'libopencv_imgcodecs.so',
+        'libopencv_imgproc.so',
+        'libopencv_videoio.so',
+        'libopencv_objdetect.so',
+        'libopencv_video.so',
+        'libopencv_tracking.so'
+    ],
+    # Static libs baked into our .so — avoids libopencv_java4.so JNI_OnLoad crash.
+    # Order matters for the linker: dependents before dependencies.
+    'android': [
+        'opencv_videoio',
+        'opencv_imgcodecs',
+        'opencv_imgproc',
+        'opencv_core',
+        'tegra_hal',
+        'tbb',
+        'cpufeatures',
+        'ittnotify',
+        'IlmImf',
+    ]
+}
+
+# ---------------------------------------------------------------------------
+# Android: resolve ABI-specific paths and link static OpenCV libs
+# ---------------------------------------------------------------------------
+if env["platform"] == "android":
+    abi_map = {
+        "arm64":  "arm64-v8a",
+        "arm32":  "armeabi-v7a",
+        "x86_64": "x86_64",
+        "x86_32": "x86",
+    }
+    abi = abi_map.get(env.get("arch", "arm64"), "arm64-v8a")
+
+    opencv_library_path = [
+        opencv_android_sdk + "/sdk/native/staticlibs/" + abi,
+        opencv_android_sdk + "/sdk/native/3rdparty/libs/" + abi,
+    ]
+    opencv_header_files = [
+        "src/",
+        opencv_android_sdk + "/sdk/native/jni/include",
+    ]
+
+    # 3rdparty libs with a double 'lib' prefix (liblibjpeg-turbo.a etc.) cannot be
+    # referenced via -l because SCons strips one 'lib', so pass them as full paths.
+    _3rdparty_dir = opencv_android_sdk + "/sdk/native/3rdparty/libs/" + abi
+    for _lib in [
+        "liblibjpeg-turbo.a",
+        "liblibpng.a",
+        "liblibwebp.a",
+        "liblibopenjp2.a",
+        "liblibtiff.a",
+        "liblibprotobuf.a",
+    ]:
+        env.Append(LINKFLAGS=[_3rdparty_dir + "/" + _lib])
+
+    # camera2ndk stub lives under API-24 dir in the sysroot; add it explicitly.
+    _ndk_root = os.environ.get("ANDROID_NDK_ROOT", "")
+    _arch_triple = {"arm64": "aarch64-linux-android", "arm32": "arm-linux-androideabi",
+                    "x86_64": "x86_64-linux-android", "x86_32": "i686-linux-android"}.get(
+                        env.get("arch", "arm64"), "aarch64-linux-android")
+    _camera2_sysroot = os.path.join(
+        _ndk_root, "toolchains", "llvm", "prebuilt", "windows-x86_64",
+        "sysroot", "usr", "lib", _arch_triple, "24"
+    )
+    opencv_library_path.append(_camera2_sysroot)
+
+    # Android system libs
+    env.Append(LIBS=['log', 'android', 'camera2ndk', 'mediandk', 'z', 'm', 'dl', 'atomic'])
+    # Fail the link if any symbol is unresolved — this surfaces dlopen failures at build time.
+    env.Append(LINKFLAGS=["-Wl,--no-undefined"])
+
+env.Append(CPPPATH=opencv_header_files)
+env.Append(LIBPATH=opencv_library_path)
+env.Append(LIBS=opencv_library_files[env["platform"]])
+
+sources = Glob("src/*.cpp")
+
+
+# Create SharedLibrary
+
+if env["platform"] == "macos":
+    library = env.SharedLibrary(
+        "demo/bin/godotopencvextension.{}.{}.framework/godotopencvextension.{}.{}".format(
+            env["platform"], env["target"], env["platform"], env["target"]
+        ),
+        source=sources,
+    )
+elif env["platform"] == "android":
+    # Android requires shared library names to start with "lib"
+    library = env.SharedLibrary(
+        "demo/bin/libgodotopencvextension{}{}".format(env["suffix"], env["SHLIBSUFFIX"]),
+        source=sources,
+    )
+else:
+    library = env.SharedLibrary(
+        "demo/bin/godotopencvextension{}{}".format(env["suffix"], env["SHLIBSUFFIX"]),
+        source=sources,
+    )
+
+Default(library)
+
+
+# ---------------------------------------------------------------------------
+# Copy gdextension file
+# ---------------------------------------------------------------------------
+def copy_extension(target, source, env):
+    print(f"Copying {source[0]} to {target[0]}")
+    shutil.copy(str(source[0]), str(target[0]))
+
+
+source_path = 'opencvextension.gdextension'
+target_path = 'demo/bin/opencvextension.gdextension'
+
+env.Command(target=target_path, source=source_path, action=copy_extension)
+
+Default(target_path)
